@@ -13,7 +13,6 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
 use windows::core::w;
 
-const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const AVG_WINDOW_SECS: u64 = 30;
 const AMBER_THRESHOLD_MBPS: f64 = 10.0;
 
@@ -162,7 +161,9 @@ pub fn spawn_monitor_thread(
 
         // Prime initial process baseline so the very first tick has accurate deltas.
         let mut last_tick = Instant::now();
-        let _ = proc_monitor.sample(last_tick, SAMPLE_INTERVAL.as_secs_f64());
+        let mut poll_interval =
+            Duration::from_secs(config_watcher.current().poll_interval_secs.max(1));
+        let _ = proc_monitor.sample(last_tick, poll_interval.as_secs_f64());
 
         let mut sustained_start: Option<Instant> = None;
         let mut last_sustained_alert: Option<Instant> = None;
@@ -170,8 +171,8 @@ pub fn spawn_monitor_thread(
         let mut last_any_alert: Option<Instant> = None;
 
         while !stop_flag.load(Ordering::Relaxed) {
-            // Sleep in short slices so Exit terminates promptly without waiting 2 full seconds.
-            let sleep_deadline = Instant::now() + SAMPLE_INTERVAL;
+            // Sleep in short slices so Exit terminates promptly without waiting a full poll interval.
+            let sleep_deadline = Instant::now() + poll_interval;
             while Instant::now() < sleep_deadline {
                 if stop_flag.load(Ordering::Relaxed) {
                     return;
@@ -181,12 +182,13 @@ pub fn spawn_monitor_thread(
             }
 
             let now = Instant::now();
-            let elapsed_secs = now.duration_since(last_tick).as_secs_f64().clamp(0.2, 30.0);
+            let elapsed_secs = now.duration_since(last_tick).as_secs_f64().clamp(0.2, 60.0);
             last_tick = now;
 
             // Reload config.json if modified on disk.
             config_watcher.reload_if_changed();
             let cfg = config_watcher.current().clone();
+            poll_interval = Duration::from_secs(cfg.poll_interval_secs.max(1));
             let leak_multiplier = resolve_leak_multiplier(cli_leak_multiplier, &cfg);
 
             // Handle manual tray cooldown reset or external `ssd_bug_sim` cooldown reset signal.
@@ -204,7 +206,7 @@ pub fn spawn_monitor_thread(
             if poll_event_signaled(&ipc_reset_test_window) && leak_multiplier > 1.0 {
                 drive_rolling_24h = RollingWindow24h::default();
                 proc_monitor = ProcessMonitor::new();
-                let _ = proc_monitor.sample(now, SAMPLE_INTERVAL.as_secs_f64());
+                let _ = proc_monitor.sample(now, poll_interval.as_secs_f64());
                 recent_drive_samples.clear();
                 sustained_start = None;
             }

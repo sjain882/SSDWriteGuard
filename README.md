@@ -106,6 +106,7 @@ On first launch, SSDWriteGuard automatically creates `%LocalAppData%\SSDWriteGua
 
 ```json
 {
+  "poll_interval_secs": 2,
   "sustained_mbps_threshold": 25.0,
   "sustained_seconds": 30,
   "daily_gb_threshold": 25.0,

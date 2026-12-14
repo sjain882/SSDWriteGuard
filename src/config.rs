@@ -3,9 +3,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+fn default_poll_interval_secs() -> u64 {
+    2
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(default = "default_poll_interval_secs")]
+    pub poll_interval_secs: u64,
     pub sustained_mbps_threshold: f64,
     pub sustained_seconds: u64,
     pub daily_gb_threshold: f64,
@@ -18,6 +24,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            poll_interval_secs: default_poll_interval_secs(),
             sustained_mbps_threshold: 25.0,
             sustained_seconds: 30,
             daily_gb_threshold: 25.0,
@@ -130,6 +137,9 @@ fn read_config(path: &Path) -> Option<Config> {
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim_start_matches('\u{feff}');
     let mut cfg: Config = serde_json::from_str(trimmed).ok()?;
+    if cfg.poll_interval_secs == 0 {
+        cfg.poll_interval_secs = default_poll_interval_secs();
+    }
     if !cfg.sustained_mbps_threshold.is_finite() || cfg.sustained_mbps_threshold <= 0.0 {
         cfg.sustained_mbps_threshold = 25.0;
     }

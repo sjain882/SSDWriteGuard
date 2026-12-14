@@ -85,6 +85,8 @@ fn main() {
 
     // Build right-click tray context menu.
     let menu = Menu::new();
+    let mut last_poll_label = format_poll_menu_label(&shared.lock().unwrap().snapshot.active_config);
+    let poll_info_item = MenuItem::new(&last_poll_label, false, None);
     let open_log_item =
         MenuItem::with_id(MENU_ID_OPEN_LOG, "Open Alert Log in Notepad++", true, None);
     let snapshot_item =
@@ -161,6 +163,8 @@ fn main() {
     let exit_item = MenuItem::with_id(MENU_ID_EXIT, "Exit", true, None);
 
     let _ = menu.append_items(&[
+        &poll_info_item,
+        &PredefinedMenuItem::separator(),
         &open_log_item,
         &snapshot_item,
         &edit_config_item,
@@ -242,6 +246,12 @@ fn main() {
                     let should_be_checked = snapshot.snoozed_remaining_mins.is_some();
                     if snooze_item.is_checked() != should_be_checked {
                         snooze_item.set_checked(should_be_checked);
+                    }
+
+                    let poll_label = format_poll_menu_label(&snapshot.active_config);
+                    if poll_label != last_poll_label {
+                        poll_info_item.set_text(&poll_label);
+                        last_poll_label = poll_label;
                     }
                     continue;
                 }
@@ -577,6 +587,16 @@ fn build_sim_amd_report() -> IncidentReport {
     }
 }
 
+fn format_poll_menu_label(cfg: &config::Config) -> String {
+    format!(
+        "Poll Delay: every {}s  |  Alert: >= {:.0} MB/s ({}s) or {:.0} GB/24h",
+        cfg.poll_interval_secs,
+        cfg.sustained_mbps_threshold,
+        cfg.sustained_seconds,
+        cfg.daily_gb_threshold
+    )
+}
+
 fn format_tooltip(snapshot: &MonitorSnapshot) -> String {
     let snooze_suffix = match snapshot.snoozed_remaining_mins {
         Some(mins) => format!(" [Snoozed {mins}m]"),
@@ -649,6 +669,10 @@ fn show_quick_status_snapshot(snapshot: &MonitorSnapshot) {
         text.push_str("Alert Status              : Active\n");
     }
 
+    text.push_str(&format!(
+        "Poll Delay                : every {}s\n",
+        snapshot.active_config.poll_interval_secs
+    ));
     text.push_str(&format!(
         "Thresholds                : >= {:.1} MB/s for {}s | >= {:.1} GB / 24h (cooldown {}m)\n",
         snapshot.active_config.sustained_mbps_threshold,
