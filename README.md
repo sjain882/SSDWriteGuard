@@ -9,7 +9,7 @@ A lightweight (~650 KB), native Windows 11 system tray utility written in Rust t
 ## Features
 
 - **Physical Drive Monitoring (Windows PDH):** Polls `\PhysicalDisk(*)\Disk Write Bytes/sec` every 2 seconds to track live write throughput (MB/s) per physical drive and `_Total`, plus cumulative rolling 24-hour GB written.
-- **Per-Process I/O Attribution:** Enumerates running processes (`CreateToolhelp32Snapshot` + `GetProcessIoCounters` + `QueryFullProcessImageNameW`) to compute live MB/s and rolling 24-hour GB written per PID/executable.
+- **Per-Process I/O Attribution (Zero Admin Required):** Uses `NtQuerySystemInformation(SystemProcessInformation)` (with `ToolHelp32` + `GetProcessIoCounters` fallback) plus `QueryFullProcessImageNameW` to track live MB/s and rolling 24-hour GB written for **all** processes—including `SYSTEM` and `TrustedInstaller` services (`TiWorker.exe`, `NVDisplay.Container.exe`, `AMDRSServ.exe`, `System`, `MsMpEng.exe`)—without Administrator privileges, plus an unaccounted-write guard so kernel/pagefile writes never misblame low-rate user apps.
 - **Two Independent Alert Triggers:**
   1. **Sustained Write Spike:** Physical drive write throughput stays `>= 25 MB/s` for `30` consecutive seconds while the #1 writing process is not on the allowlist.
   2. **Silent Daily Leak:** Non-allowlisted physical drive writes—or any single non-allowlisted process's writes—exceed `25 GB` within a rolling 24-hour window, even if instantaneous write speed stays below 25 MB/s.
@@ -113,7 +113,9 @@ On first launch, SSDWriteGuard automatically creates `%LocalAppData%\SSDWriteGua
   "allowlist": [
     "Steam.exe",
     "qbittorrent.exe",
-    "robocopy.exe"
+    "robocopy.exe",
+    "TiWorker.exe",
+    "TrustedInstaller.exe"
   ]
 }
 ```

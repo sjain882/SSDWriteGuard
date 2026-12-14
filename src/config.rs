@@ -26,6 +26,8 @@ impl Default for Config {
                 "Steam.exe".to_string(),
                 "qbittorrent.exe".to_string(),
                 "robocopy.exe".to_string(),
+                "TiWorker.exe".to_string(),
+                "TrustedInstaller.exe".to_string(),
             ],
             test_leak_multiplier: None,
         }

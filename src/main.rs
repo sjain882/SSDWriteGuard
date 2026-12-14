@@ -721,6 +721,8 @@ mod tests {
         assert!(cfg.is_allowlisted("STEAM.EXE"));
         assert!(cfg.is_allowlisted("qbittorrent.exe"));
         assert!(cfg.is_allowlisted("robocopy.exe"));
+        assert!(cfg.is_allowlisted("TiWorker.exe"));
+        assert!(cfg.is_allowlisted("TrustedInstaller.exe"));
         assert!(!cfg.is_allowlisted("language_server.exe"));
     }
 
@@ -892,6 +894,68 @@ mod tests {
         assert!(
             !expected_temp_dir.exists(),
             "Temp live-fire directory should be cleaned up automatically"
+        );
+    }
+
+    #[test]
+    fn nt_query_sees_system_processes_and_matches_get_process_io_counters() {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
+        };
+
+        let mut pm = ProcessMonitor::new();
+        let snap = pm
+            .debug_query_nt_snapshot()
+            .expect("NtQuerySystemInformation succeeds without admin");
+
+        let has_system_pid4 = snap.iter().any(|(pid, name, _)| *pid == 4 && name == "System");
+        assert!(
+            has_system_pid4,
+            "Expected System (PID 4) to be visible via NtQuerySystemInformation"
+        );
+
+        let system_services: Vec<&str> = snap
+            .iter()
+            .filter(|(_, name, _)| {
+                name.eq_ignore_ascii_case("svchost.exe")
+                    || name.eq_ignore_ascii_case("TiWorker.exe")
+                    || name.eq_ignore_ascii_case("TrustedInstaller.exe")
+                    || name.eq_ignore_ascii_case("NVDisplay.Container.exe")
+                    || name.eq_ignore_ascii_case("MsMpEng.exe")
+            })
+            .map(|(_, name, _)| name.as_str())
+            .collect();
+        assert!(
+            !system_services.is_empty(),
+            "Expected SYSTEM services (e.g. svchost.exe / NVDisplay.Container.exe) to be visible"
+        );
+
+        // Verify Reserved7[4] == WriteTransferCount against GetProcessIoCounters for our own PID.
+        let my_pid = std::process::id();
+        let mut io_before = IO_COUNTERS::default();
+        unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut io_before) }
+            .expect("GetProcessIoCounters succeeds");
+
+        let nt_self = snap
+            .iter()
+            .find(|(pid, _, _)| *pid == my_pid)
+            .expect("Self PID present in NtQuerySystemInformation");
+
+        // Compare within a small tolerance for stdout/test harness writes occurring between calls.
+        let diff = nt_self.2.abs_diff(io_before.WriteTransferCount);
+        println!(
+            "NT QUERY VERIFIED: total_procs={}, system_services_seen={}, self_nt_bytes={}, self_io_bytes={}, diff={}",
+            snap.len(),
+            system_services.len(),
+            nt_self.2,
+            io_before.WriteTransferCount,
+            diff
+        );
+        assert!(
+            diff < 256 * 1024,
+            "Expected NtQuerySystemInformation Reserved7[4] ({}) to match GetProcessIoCounters.WriteTransferCount ({})",
+            nt_self.2,
+            io_before.WriteTransferCount
         );
     }
 }

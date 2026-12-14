@@ -271,6 +271,35 @@ pub fn spawn_monitor_thread(
                     .then_with(|| a.pid.cmp(&b.pid))
             });
 
+            // Unaccounted-write guard: if physical drive throughput is high (>= 10 MB/s) and
+            // far exceeds all visible processes combined (e.g., kernel pagefile/dirty-page flush
+            // or storage filter driver I/O), insert an explicit `<System / Kernel / Unattributed>`
+            // entry so a low-rate user app (~1 MB/s) is never misblamed as the #1 culprit.
+            let sum_proc_live_mbps: f64 = processes.iter().map(|p| p.live_mb_per_sec).sum();
+            let top_proc_live_mbps = processes
+                .first()
+                .map(|p| p.live_mb_per_sec)
+                .unwrap_or(0.0);
+            let unaccounted_mbps = (live_drive_mbps - sum_proc_live_mbps).max(0.0);
+            if live_drive_mbps >= AMBER_THRESHOLD_MBPS
+                && unaccounted_mbps > 5.0
+                && unaccounted_mbps > top_proc_live_mbps
+            {
+                processes.insert(
+                    0,
+                    ProcessWriteInfo {
+                        pid: 4,
+                        name: "<System / Kernel / Unattributed>".to_string(),
+                        full_path: "<Windows Kernel / Pagefile / Unattributed Physical Drive I/O>"
+                            .to_string(),
+                        live_mb_per_sec: unaccounted_mbps,
+                        rolling_24h_bytes: 0,
+                        rolling_24h_gb: 0.0,
+                        is_running: true,
+                    },
+                );
+            }
+
             let top_live_process = processes.first().cloned();
             let top_live_is_allowlisted = top_live_process
                 .as_ref()
