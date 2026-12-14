@@ -1,0 +1,440 @@
+use crate::alert::{IncidentReport, dispatch_alert};
+use crate::config::{Config, ConfigWatcher};
+use crate::icons::TrayStatusColor;
+use crate::pdh_monitor::{DriveWriteRate, PdhDiskMonitor};
+use crate::process_monitor::{ProcessMonitor, ProcessWriteInfo, RollingWindow24h};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+use windows::core::w;
+
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+const AVG_WINDOW_SECS: u64 = 30;
+const AMBER_THRESHOLD_MBPS: f64 = 10.0;
+
+#[derive(Debug, Clone)]
+pub struct MonitorSnapshot {
+    pub live_drive_mbps: f64,
+    pub avg_30s_mbps: f64,
+    pub rolling_24h_gb: f64,
+    pub drives: Vec<DriveWriteRate>,
+    pub top_processes: Vec<ProcessWriteInfo>,
+    pub top_process_label: String,
+    pub status_color: TrayStatusColor,
+    pub snoozed_remaining_mins: Option<u64>,
+    pub active_config: Config,
+    pub effective_leak_multiplier: f64,
+    pub pdh_error: Option<u32>,
+}
+
+impl Default for MonitorSnapshot {
+    fn default() -> Self {
+        Self {
+            live_drive_mbps: 0.0,
+            avg_30s_mbps: 0.0,
+            rolling_24h_gb: 0.0,
+            drives: Vec::new(),
+            top_processes: Vec::new(),
+            top_process_label: "Idle".to_string(),
+            status_color: TrayStatusColor::Green,
+            snoozed_remaining_mins: None,
+            active_config: Config::default(),
+            effective_leak_multiplier: 1.0,
+            pdh_error: None,
+        }
+    }
+}
+
+pub struct SharedState {
+    pub snapshot: MonitorSnapshot,
+    pub snoozed_until: Option<Instant>,
+}
+
+impl SharedState {
+    pub fn new(initial_config: Config, effective_leak_multiplier: f64) -> Self {
+        Self {
+            snapshot: MonitorSnapshot {
+                active_config: initial_config,
+                effective_leak_multiplier,
+                ..Default::default()
+            },
+            snoozed_until: None,
+        }
+    }
+
+    pub fn is_snoozed(&self, now: Instant) -> bool {
+        self.snoozed_until.is_some_and(|until| now < until)
+    }
+
+    pub fn snooze_remaining_mins(&self, now: Instant) -> Option<u64> {
+        self.snoozed_until.and_then(|until| {
+            if now < until {
+                let secs = until.duration_since(now).as_secs();
+                Some(secs.div_ceil(60).max(1))
+            } else {
+                None
+            }
+        })
+    }
+}
+
+struct EventGuard(HANDLE);
+
+impl Drop for EventGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn create_named_auto_reset_event(name: windows::core::PCWSTR) -> Option<EventGuard> {
+    match unsafe { CreateEventW(None, false, false, name) } {
+        Ok(h) if !h.is_invalid() => Some(EventGuard(h)),
+        _ => None,
+    }
+}
+
+fn poll_event_signaled(event: &Option<EventGuard>) -> bool {
+    match event {
+        Some(ev) => unsafe { WaitForSingleObject(ev.0, 0) == WAIT_OBJECT_0 },
+        None => false,
+    }
+}
+
+pub fn resolve_leak_multiplier(cli_override: Option<f64>, cfg: &Config) -> f64 {
+    if let Some(m) = cli_override
+        && m.is_finite()
+        && m >= 1.0
+    {
+        return m;
+    }
+    if let Ok(raw) = std::env::var("SSDWRITEGUARD_TEST_LEAK_MULTIPLIER")
+        && let Ok(m) = raw.trim().parse::<f64>()
+        && m.is_finite()
+        && m >= 1.0
+    {
+        return m;
+    }
+    if let Some(m) = cfg.test_leak_multiplier
+        && m.is_finite()
+        && m >= 1.0
+    {
+        return m;
+    }
+    1.0
+}
+
+pub fn spawn_monitor_thread(
+    shared: Arc<Mutex<SharedState>>,
+    stop_flag: Arc<AtomicBool>,
+    cooldown_reset_flag: Arc<AtomicBool>,
+    cli_leak_multiplier: Option<f64>,
+    main_thread_id: u32,
+    tray_update_msg: u32,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut config_watcher = ConfigWatcher::load_or_create();
+        let mut pdh = PdhDiskMonitor::new();
+        let mut proc_monitor = ProcessMonitor::new();
+        let mut drive_rolling_24h = RollingWindow24h::default();
+        let mut recent_drive_samples: VecDeque<(Instant, f64)> = VecDeque::new();
+
+        // Named Win32 events allow `ssd_bug_sim` to detect a running SSDWriteGuard instance
+        // and reset cooldowns (and synthetic 24h test windows when multiplier > 1x) cleanly.
+        let ipc_reset_cooldowns =
+            create_named_auto_reset_event(w!("Local\\SSDWriteGuard_ResetCooldowns"));
+        let ipc_reset_test_window =
+            create_named_auto_reset_event(w!("Local\\SSDWriteGuard_ResetTestWindow"));
+
+        // Prime initial process baseline so the very first tick has accurate deltas.
+        let mut last_tick = Instant::now();
+        let _ = proc_monitor.sample(last_tick, SAMPLE_INTERVAL.as_secs_f64());
+
+        let mut sustained_start: Option<Instant> = None;
+        let mut last_sustained_alert: Option<Instant> = None;
+        let mut last_daily_alert: Option<Instant> = None;
+        let mut last_any_alert: Option<Instant> = None;
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            // Sleep in short slices so Exit terminates promptly without waiting 2 full seconds.
+            let sleep_deadline = Instant::now() + SAMPLE_INTERVAL;
+            while Instant::now() < sleep_deadline {
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                let remaining = sleep_deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(100)));
+            }
+
+            let now = Instant::now();
+            let elapsed_secs = now.duration_since(last_tick).as_secs_f64().clamp(0.2, 30.0);
+            last_tick = now;
+
+            // Reload config.json if modified on disk.
+            config_watcher.reload_if_changed();
+            let cfg = config_watcher.current().clone();
+            let leak_multiplier = resolve_leak_multiplier(cli_leak_multiplier, &cfg);
+
+            // Handle manual tray cooldown reset or external `ssd_bug_sim` cooldown reset signal.
+            let reset_cooldowns = cooldown_reset_flag.swap(false, Ordering::AcqRel)
+                || poll_event_signaled(&ipc_reset_cooldowns);
+            if reset_cooldowns {
+                last_sustained_alert = None;
+                last_daily_alert = None;
+                last_any_alert = None;
+                sustained_start = None;
+            }
+
+            // In test-multiplier mode, allow `ssd_bug_sim` to clear prior synthetic 24h totals
+            // between consecutive test scenarios so earlier spikes do not bleed into later tests.
+            if poll_event_signaled(&ipc_reset_test_window) && leak_multiplier > 1.0 {
+                drive_rolling_24h = RollingWindow24h::default();
+                proc_monitor = ProcessMonitor::new();
+                let _ = proc_monitor.sample(now, SAMPLE_INTERVAL.as_secs_f64());
+                recent_drive_samples.clear();
+                sustained_start = None;
+            }
+
+            // Retry PDH initialization if it failed previously.
+            if pdh.is_err() {
+                pdh = PdhDiskMonitor::new();
+            }
+
+            let (pdh_sample, pdh_error) = match pdh.as_mut() {
+                Ok(mon) => match mon.sample() {
+                    Ok(s) => (s, None),
+                    Err(code) => (Default::default(), Some(code)),
+                },
+                Err(code) => (Default::default(), Some(*code)),
+            };
+
+            let minute_index = proc_monitor.current_minute_index(now);
+            let interval_drive_bytes =
+                (pdh_sample.total_bytes_per_sec * elapsed_secs).round().max(0.0) as u64;
+            drive_rolling_24h.add(minute_index, interval_drive_bytes);
+            let drive_24h_gb = drive_rolling_24h.total_gb() * leak_multiplier;
+
+            // Effective live drive throughput: max of _Total and busiest individual physical drive.
+            let max_single_drive_mbps = pdh_sample
+                .drives
+                .iter()
+                .map(|d| d.mb_per_sec)
+                .fold(0.0_f64, f64::max);
+            let live_drive_mbps = pdh_sample.total_mb_per_sec.max(max_single_drive_mbps);
+
+            // Track rolling 30-second average MB/s.
+            recent_drive_samples.push_back((now, live_drive_mbps));
+            while let Some(&(ts, _)) = recent_drive_samples.front() {
+                if now.duration_since(ts).as_secs() > AVG_WINDOW_SECS {
+                    recent_drive_samples.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let avg_30s_mbps = if recent_drive_samples.is_empty() {
+                live_drive_mbps
+            } else {
+                let sum: f64 = recent_drive_samples.iter().map(|&(_, v)| v).sum();
+                sum / recent_drive_samples.len() as f64
+            };
+
+            // Sample per-process I/O counters and apply leak multiplier to 24h totals when active.
+            let mut processes = proc_monitor.sample(now, elapsed_secs);
+            if leak_multiplier > 1.0 {
+                for proc in &mut processes {
+                    proc.rolling_24h_gb *= leak_multiplier;
+                    proc.rolling_24h_bytes =
+                        ((proc.rolling_24h_bytes as f64) * leak_multiplier).min(u64::MAX as f64)
+                            as u64;
+                }
+            }
+
+            // Sort by live MB/s descending (tie-break by 24h GB descending) for live monitoring & spikes.
+            processes.sort_by(|a, b| {
+                b.live_mb_per_sec
+                    .total_cmp(&a.live_mb_per_sec)
+                    .then_with(|| b.rolling_24h_bytes.cmp(&a.rolling_24h_bytes))
+                    .then_with(|| a.pid.cmp(&b.pid))
+            });
+
+            let top_live_process = processes.first().cloned();
+            let top_live_is_allowlisted = top_live_process
+                .as_ref()
+                .is_some_and(|p| cfg.is_allowlisted(&p.name));
+
+            // Check snooze state (and clear expired snooze).
+            let (is_snoozed, snoozed_remaining_mins) = {
+                let mut guard = shared.lock().unwrap();
+                if let Some(until) = guard.snoozed_until
+                    && now >= until
+                {
+                    guard.snoozed_until = None;
+                }
+                (guard.is_snoozed(now), guard.snooze_remaining_mins(now))
+            };
+
+            let cooldown = Duration::from_secs(cfg.cooldown_minutes.saturating_mul(60));
+
+            // --- Trigger 1: Sustained Write Spike ---
+            let mut alert_to_fire: Option<IncidentReport> = None;
+
+            if live_drive_mbps >= cfg.sustained_mbps_threshold && !top_live_is_allowlisted {
+                let start = *sustained_start.get_or_insert(now);
+                let sustained_elapsed = now.duration_since(start).as_secs();
+                if sustained_elapsed >= cfg.sustained_seconds {
+                    let cooldown_ok = last_sustained_alert
+                        .is_none_or(|prev| now.duration_since(prev) >= cooldown);
+                    if !is_snoozed && cooldown_ok {
+                        let top5: Vec<ProcessWriteInfo> =
+                            processes.iter().take(5).cloned().collect();
+                        alert_to_fire = Some(IncidentReport {
+                            trigger_reason: format!(
+                                "Sustained Write Spike (>= {:.1} MB/s for {}s)",
+                                cfg.sustained_mbps_threshold, cfg.sustained_seconds
+                            ),
+                            drives: pdh_sample.drives.clone(),
+                            live_drive_mbps,
+                            avg_30s_mbps,
+                            rolling_24h_gb: drive_24h_gb,
+                            top_processes: top5,
+                            is_simulated_test: false,
+                        });
+                        last_sustained_alert = Some(now);
+                        last_any_alert = Some(now);
+                        sustained_start = None;
+                    }
+                }
+            } else {
+                sustained_start = None;
+            }
+
+            // --- Trigger 2: Silent Daily Leak ---
+            // Hold off only while an active non-allowlisted >= threshold spike is counting up
+            // toward Trigger 1, so high-speed spikes trigger Sustained Write Spike cleanly even
+            // when `--test-leak-multiplier` is enabled.
+            if alert_to_fire.is_none() && sustained_start.is_none() {
+                let allowlisted_24h_gb: f64 = processes
+                    .iter()
+                    .filter(|p| cfg.is_allowlisted(&p.name))
+                    .map(|p| p.rolling_24h_gb)
+                    .sum();
+                let non_allowlisted_drive_24h_gb = (drive_24h_gb - allowlisted_24h_gb).max(0.0);
+
+                let top_non_allowlisted_24h = processes
+                    .iter()
+                    .filter(|p| !cfg.is_allowlisted(&p.name))
+                    .max_by(|a, b| a.rolling_24h_bytes.cmp(&b.rolling_24h_bytes));
+
+                let single_proc_exceeded = top_non_allowlisted_24h
+                    .filter(|p| p.rolling_24h_gb >= cfg.daily_gb_threshold);
+                let total_drive_exceeded = non_allowlisted_drive_24h_gb >= cfg.daily_gb_threshold;
+
+                if single_proc_exceeded.is_some() || total_drive_exceeded {
+                    let cooldown_ok = last_daily_alert
+                        .is_none_or(|prev| now.duration_since(prev) >= cooldown);
+                    if !is_snoozed && cooldown_ok {
+                        // Sort by rolling 24h GB written descending so the leaking process is #1.
+                        let mut by_24h = processes.clone();
+                        by_24h.sort_by(|a, b| {
+                            b.rolling_24h_bytes
+                                .cmp(&a.rolling_24h_bytes)
+                                .then_with(|| b.live_mb_per_sec.total_cmp(&a.live_mb_per_sec))
+                        });
+
+                        let mult_note = if leak_multiplier > 1.0 {
+                            format!(" [test-leak-multiplier: {leak_multiplier:.0}x]")
+                        } else {
+                            String::new()
+                        };
+
+                        let reason = if let Some(offender) = single_proc_exceeded {
+                            format!(
+                                "Silent Daily Leak ({} PID {} wrote {:.2} GB >= {:.1} GB in 24h){mult_note}",
+                                offender.name,
+                                offender.pid,
+                                offender.rolling_24h_gb,
+                                cfg.daily_gb_threshold
+                            )
+                        } else {
+                            format!(
+                                "Silent Daily Leak (Physical drive non-allowlisted writes {:.2} GB >= {:.1} GB in 24h){mult_note}",
+                                non_allowlisted_drive_24h_gb, cfg.daily_gb_threshold
+                            )
+                        };
+
+                        alert_to_fire = Some(IncidentReport {
+                            trigger_reason: reason,
+                            drives: pdh_sample.drives.clone(),
+                            live_drive_mbps,
+                            avg_30s_mbps,
+                            rolling_24h_gb: drive_24h_gb,
+                            top_processes: by_24h.into_iter().take(5).collect(),
+                            is_simulated_test: false,
+                        });
+                        last_daily_alert = Some(now);
+                        last_any_alert = Some(now);
+                    }
+                }
+            }
+
+            if let Some(report) = alert_to_fire {
+                dispatch_alert(report);
+            }
+
+            // Compute tray icon color:
+            // Red = alert triggered (within cooldown window) or snoozed
+            // Amber = live write rate > 10 MB/s
+            // Green = normal
+            let alert_active = last_any_alert
+                .is_some_and(|prev| now.duration_since(prev) < cooldown);
+            let status_color = if is_snoozed || alert_active {
+                TrayStatusColor::Red
+            } else if live_drive_mbps > AMBER_THRESHOLD_MBPS {
+                TrayStatusColor::Amber
+            } else {
+                TrayStatusColor::Green
+            };
+
+            let top_process_label = match &top_live_process {
+                Some(p) if p.live_mb_per_sec >= 0.05 || p.rolling_24h_bytes > 0 => p.name.clone(),
+                _ => "Idle".to_string(),
+            };
+
+            let snapshot = MonitorSnapshot {
+                live_drive_mbps,
+                avg_30s_mbps,
+                rolling_24h_gb: drive_24h_gb,
+                drives: pdh_sample.drives,
+                top_processes: processes.into_iter().take(5).collect(),
+                top_process_label,
+                status_color,
+                snoozed_remaining_mins,
+                active_config: cfg,
+                effective_leak_multiplier: leak_multiplier,
+                pdh_error,
+            };
+
+            {
+                let mut guard = shared.lock().unwrap();
+                guard.snapshot = snapshot;
+            }
+
+            unsafe {
+                let _ = PostThreadMessageW(
+                    main_thread_id,
+                    tray_update_msg,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    })
+}

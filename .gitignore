@@ -1,0 +1,10 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
