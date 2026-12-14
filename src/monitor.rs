@@ -53,6 +53,10 @@ impl Default for MonitorSnapshot {
 pub struct SharedState {
     pub snapshot: MonitorSnapshot,
     pub snoozed_until: Option<Instant>,
+    /// When set to a future Instant, a single real PDH sample >= threshold fires immediately
+    /// (used by the quick ~2s Live-Fire tray test so real PDH + process detection can be verified
+    /// without waiting 30 seconds).
+    pub live_fire_quick_until: Option<Instant>,
 }
 
 impl SharedState {
@@ -64,6 +68,7 @@ impl SharedState {
                 ..Default::default()
             },
             snoozed_until: None,
+            live_fire_quick_until: None,
         }
     }
 
@@ -136,6 +141,7 @@ pub fn spawn_monitor_thread(
     shared: Arc<Mutex<SharedState>>,
     stop_flag: Arc<AtomicBool>,
     cooldown_reset_flag: Arc<AtomicBool>,
+    live_fire_triggered_flag: Arc<AtomicBool>,
     cli_leak_multiplier: Option<f64>,
     main_thread_id: u32,
     tray_update_msg: u32,
@@ -270,46 +276,83 @@ pub fn spawn_monitor_thread(
                 .as_ref()
                 .is_some_and(|p| cfg.is_allowlisted(&p.name));
 
-            // Check snooze state (and clear expired snooze).
-            let (is_snoozed, snoozed_remaining_mins) = {
+            // Check snooze state (and clear expired snooze / expired quick live-fire arm).
+            let (is_snoozed, snoozed_remaining_mins, quick_live_fire_armed) = {
                 let mut guard = shared.lock().unwrap();
                 if let Some(until) = guard.snoozed_until
                     && now >= until
                 {
                     guard.snoozed_until = None;
                 }
-                (guard.is_snoozed(now), guard.snooze_remaining_mins(now))
+                if let Some(until) = guard.live_fire_quick_until
+                    && now >= until
+                {
+                    guard.live_fire_quick_until = None;
+                }
+                (
+                    guard.is_snoozed(now),
+                    guard.snooze_remaining_mins(now),
+                    guard.live_fire_quick_until.is_some(),
+                )
             };
 
             let cooldown = Duration::from_secs(cfg.cooldown_minutes.saturating_mul(60));
 
-            // --- Trigger 1: Sustained Write Spike ---
+            // --- Trigger 1: Sustained Write Spike (or Quick Live-Fire real-hardware trigger) ---
             let mut alert_to_fire: Option<IncidentReport> = None;
 
             if live_drive_mbps >= cfg.sustained_mbps_threshold && !top_live_is_allowlisted {
-                let start = *sustained_start.get_or_insert(now);
-                let sustained_elapsed = now.duration_since(start).as_secs();
-                if sustained_elapsed >= cfg.sustained_seconds {
-                    let cooldown_ok = last_sustained_alert
-                        .is_none_or(|prev| now.duration_since(prev) >= cooldown);
-                    if !is_snoozed && cooldown_ok {
-                        let top5: Vec<ProcessWriteInfo> =
-                            processes.iter().take(5).cloned().collect();
-                        alert_to_fire = Some(IncidentReport {
-                            trigger_reason: format!(
-                                "Sustained Write Spike (>= {:.1} MB/s for {}s)",
-                                cfg.sustained_mbps_threshold, cfg.sustained_seconds
-                            ),
-                            drives: pdh_sample.drives.clone(),
-                            live_drive_mbps,
-                            avg_30s_mbps,
-                            rolling_24h_gb: drive_24h_gb,
-                            top_processes: top5,
-                            is_simulated_test: false,
-                        });
-                        last_sustained_alert = Some(now);
-                        last_any_alert = Some(now);
-                        sustained_start = None;
+                if quick_live_fire_armed && !is_snoozed {
+                    // Quick Live-Fire mode: real PDH >= threshold + real process I/O attribution,
+                    // triggering on the first qualifying 2s sample instead of waiting 30s.
+                    {
+                        let mut guard = shared.lock().unwrap();
+                        guard.live_fire_quick_until = None;
+                    }
+                    live_fire_triggered_flag.store(true, Ordering::Release);
+                    let top5: Vec<ProcessWriteInfo> =
+                        processes.iter().take(5).cloned().collect();
+                    alert_to_fire = Some(IncidentReport {
+                        trigger_reason: format!(
+                            "[LIVE-FIRE TEST] Real Physical Write Spike ({:.1} MB/s >= {:.1} MB/s threshold)",
+                            live_drive_mbps, cfg.sustained_mbps_threshold
+                        ),
+                        drives: pdh_sample.drives.clone(),
+                        live_drive_mbps,
+                        avg_30s_mbps,
+                        rolling_24h_gb: drive_24h_gb,
+                        top_processes: top5,
+                        is_simulated_test: false,
+                    });
+                    last_sustained_alert = Some(now);
+                    last_any_alert = Some(now);
+                    sustained_start = None;
+                } else {
+                    let start = *sustained_start.get_or_insert(now);
+                    let sustained_elapsed = now.duration_since(start).as_secs();
+                    if sustained_elapsed >= cfg.sustained_seconds {
+                        let cooldown_ok = last_sustained_alert
+                            .is_none_or(|prev| now.duration_since(prev) >= cooldown);
+                        if !is_snoozed && cooldown_ok {
+                            live_fire_triggered_flag.store(true, Ordering::Release);
+                            let top5: Vec<ProcessWriteInfo> =
+                                processes.iter().take(5).cloned().collect();
+                            alert_to_fire = Some(IncidentReport {
+                                trigger_reason: format!(
+                                    "Sustained Write Spike (>= {:.1} MB/s for {}s)",
+                                    cfg.sustained_mbps_threshold, cfg.sustained_seconds
+                                ),
+                                drives: pdh_sample.drives.clone(),
+                                live_drive_mbps,
+                                avg_30s_mbps,
+                                rolling_24h_gb: drive_24h_gb,
+                                top_processes: top5,
+                                is_simulated_test: false,
+                            });
+                            last_sustained_alert = Some(now);
+                            last_any_alert = Some(now);
+                            sustained_start = None;
+                        }
                     }
                 }
             } else {

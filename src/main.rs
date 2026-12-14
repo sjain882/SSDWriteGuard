@@ -3,6 +3,7 @@
 mod alert;
 mod config;
 mod icons;
+mod live_fire;
 mod monitor;
 mod pdh_monitor;
 mod process_monitor;
@@ -36,6 +37,8 @@ const MENU_ID_EDIT_CONFIG: &str = "edit_config";
 const MENU_ID_TEST_ANTIGRAVITY: &str = "test_sim_antigravity";
 const MENU_ID_TEST_NVIDIA: &str = "test_sim_nvidia";
 const MENU_ID_TEST_AMD: &str = "test_sim_amd";
+const MENU_ID_LIVEFIRE_QUICK: &str = "test_livefire_quick";
+const MENU_ID_LIVEFIRE_SUSTAINED: &str = "test_livefire_sustained";
 const MENU_ID_RESET_COOLDOWNS: &str = "reset_alert_cooldowns";
 const MENU_ID_SNOOZE_1H: &str = "snooze_1h";
 const MENU_ID_EXIT: &str = "exit";
@@ -76,6 +79,8 @@ fn main() {
     )));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let cooldown_reset_flag = Arc::new(AtomicBool::new(false));
+    let live_fire_triggered_flag = Arc::new(AtomicBool::new(false));
+    let live_fire_in_progress = Arc::new(AtomicBool::new(false));
     let main_thread_id = unsafe { GetCurrentThreadId() };
 
     // Build right-click tray context menu.
@@ -91,26 +96,42 @@ fn main() {
         None,
     );
 
-    // Build "Test Alerts" submenu with 4 dry-run/test actions.
+    // Build "Test Alerts" submenu clearly separating Synthetic (Dry-Run) vs Live-Fire (Real SSD Writes).
     let test_alerts_submenu = Submenu::new("Test Alerts", true);
+    let synthetic_header = MenuItem::new("── Synthetic (Dry-Run — No Disk Writes) ──", false, None);
     let sim_antigravity_item = MenuItem::with_id(
         MENU_ID_TEST_ANTIGRAVITY,
-        "Simulate Antigravity language_server.exe Loop",
+        "Synthetic: Antigravity language_server.exe Loop",
         true,
         None,
     );
     let sim_nvidia_item = MenuItem::with_id(
         MENU_ID_TEST_NVIDIA,
-        "Simulate NVIDIA NVDisplay.Container.exe Bug",
+        "Synthetic: NVIDIA NVDisplay.Container.exe Bug",
         true,
         None,
     );
     let sim_amd_item = MenuItem::with_id(
         MENU_ID_TEST_AMD,
-        "Simulate AMD AMDRSServ.exe Telemetry Leak",
+        "Synthetic: AMD AMDRSServ.exe Telemetry Leak",
         true,
         None,
     );
+
+    let livefire_header = MenuItem::new("── Live-Fire (Real Physical SSD Writes) ──", false, None);
+    let livefire_quick_item = MenuItem::with_id(
+        MENU_ID_LIVEFIRE_QUICK,
+        "Live-Fire: Quick ~2s Crazy-Write Burst (Real PDH + I/O)",
+        true,
+        None,
+    );
+    let livefire_sustained_item = MenuItem::with_id(
+        MENU_ID_LIVEFIRE_SUSTAINED,
+        "Live-Fire: Full 35s Sustained Spike (Real Threshold)",
+        true,
+        None,
+    );
+
     let reset_cooldowns_item = MenuItem::with_id(
         MENU_ID_RESET_COOLDOWNS,
         "Reset Alert Cooldowns",
@@ -118,9 +139,14 @@ fn main() {
         None,
     );
     let _ = test_alerts_submenu.append_items(&[
+        &synthetic_header,
         &sim_antigravity_item,
         &sim_nvidia_item,
         &sim_amd_item,
+        &PredefinedMenuItem::separator(),
+        &livefire_header,
+        &livefire_quick_item,
+        &livefire_sustained_item,
         &PredefinedMenuItem::separator(),
         &reset_cooldowns_item,
     ]);
@@ -187,6 +213,7 @@ fn main() {
         Arc::clone(&shared),
         Arc::clone(&stop_flag),
         Arc::clone(&cooldown_reset_flag),
+        Arc::clone(&live_fire_triggered_flag),
         cli_leak_multiplier,
         main_thread_id,
         WM_APP_TRAY_UPDATE,
@@ -244,6 +271,26 @@ fn main() {
                             }
                             MENU_ID_TEST_AMD => {
                                 trigger_simulated_alert(build_sim_amd_report());
+                            }
+                            MENU_ID_LIVEFIRE_QUICK => {
+                                start_live_fire_test(
+                                    true,
+                                    &shared,
+                                    &stop_flag,
+                                    &cooldown_reset_flag,
+                                    &live_fire_triggered_flag,
+                                    &live_fire_in_progress,
+                                );
+                            }
+                            MENU_ID_LIVEFIRE_SUSTAINED => {
+                                start_live_fire_test(
+                                    false,
+                                    &shared,
+                                    &stop_flag,
+                                    &cooldown_reset_flag,
+                                    &live_fire_triggered_flag,
+                                    &live_fire_in_progress,
+                                );
                             }
                             MENU_ID_RESET_COOLDOWNS => {
                                 cooldown_reset_flag.store(true, Ordering::Release);
@@ -326,6 +373,123 @@ fn main() {
 fn trigger_simulated_alert(report: IncidentReport) {
     thread::spawn(move || {
         dispatch_alert(report);
+    });
+}
+
+fn start_live_fire_test(
+    quick_burst: bool,
+    shared: &Arc<Mutex<SharedState>>,
+    stop_flag: &Arc<AtomicBool>,
+    cooldown_reset_flag: &Arc<AtomicBool>,
+    live_fire_triggered_flag: &Arc<AtomicBool>,
+    live_fire_in_progress: &Arc<AtomicBool>,
+) {
+    let now = Instant::now();
+    let (is_snoozed, threshold_mbps, sustained_secs) = {
+        let guard = shared.lock().unwrap();
+        (
+            guard.is_snoozed(now),
+            guard.snapshot.active_config.sustained_mbps_threshold,
+            guard.snapshot.active_config.sustained_seconds,
+        )
+    };
+
+    if is_snoozed {
+        show_info_box(
+            "SSDWriteGuard — Live-Fire Test Blocked (Snoozed)".to_string(),
+            "Alerts are currently snoozed.\n\n\
+             Uncheck \"Snooze Alerts for 1 Hour\" in the tray menu before running a Live-Fire test."
+                .to_string(),
+        );
+        return;
+    }
+
+    if live_fire_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        show_info_box(
+            "SSDWriteGuard — Live-Fire Test Already Running".to_string(),
+            "A Live-Fire physical write test is already in progress.\n\
+             Please wait for it to finish and clean up."
+                .to_string(),
+        );
+        return;
+    }
+
+    // Clear cooldowns and reset the trigger sentinel before writing.
+    cooldown_reset_flag.store(true, Ordering::Release);
+    live_fire_triggered_flag.store(false, Ordering::Release);
+
+    if quick_burst {
+        let mut guard = shared.lock().unwrap();
+        guard.live_fire_quick_until = Some(Instant::now() + Duration::from_secs(12));
+    }
+
+    let stop_clone = Arc::clone(stop_flag);
+    let triggered_clone = Arc::clone(live_fire_triggered_flag);
+    let running_clone = Arc::clone(live_fire_in_progress);
+    let shared_clone = Arc::clone(shared);
+
+    thread::spawn(move || {
+        let result = if quick_burst {
+            // Write hard (~3x threshold, min 90 MB/s) for up to 4.5s, stopping immediately
+            // once the real 2s PDH + process monitor tick fires the alert (typically ~2s).
+            let target_mbps = (threshold_mbps * 3.5).clamp(90.0, 250.0);
+            live_fire::run_write_burst(
+                target_mbps,
+                Duration::from_millis(4500),
+                256,
+                &stop_clone,
+                Some(&triggered_clone),
+            )
+        } else {
+            // Full real-world sustained spike test: exceeds sustained_mbps_threshold for
+            // sustained_seconds + 6s (e.g., 36s) with no shortcut, stopping once alerted.
+            let target_mbps = (threshold_mbps * 1.5).max(38.0);
+            let duration = Duration::from_secs(sustained_secs.saturating_add(8));
+            live_fire::run_write_burst(
+                target_mbps,
+                duration,
+                512,
+                &stop_clone,
+                Some(&triggered_clone),
+            )
+        };
+
+        // Ensure quick-trigger arm is cleared once the burst finishes.
+        if quick_burst
+            && let Ok(mut guard) = shared_clone.lock()
+        {
+            guard.live_fire_quick_until = None;
+        }
+        running_clone.store(false, Ordering::Release);
+
+        match result {
+            Ok(res) => {
+                if !stop_clone.load(Ordering::Relaxed)
+                    && !triggered_clone.load(Ordering::Acquire)
+                {
+                    let mb_written = res.bytes_written as f64 / BYTES_PER_MB;
+                    show_info_box(
+                        "SSDWriteGuard — Live-Fire Test Did Not Trigger".to_string(),
+                        format!(
+                            "The Live-Fire write burst finished without crossing the alert threshold.\n\n\
+                             Written   : {:.1} MB in {:.2}s (avg {:.1} MB/s)\n\
+                             Threshold : >= {:.1} MB/s\n\n\
+                             Check your config.json threshold, allowlist, or drive speed.",
+                            mb_written, res.elapsed_secs, res.avg_mb_per_sec, threshold_mbps
+                        ),
+                    );
+                }
+            }
+            Err(err) => {
+                alert::show_topmost_error_box(
+                    "SSDWriteGuard — Live-Fire Test Error".to_string(),
+                    format!("Failed to write temporary live-fire file in %TEMP%:\n{err}"),
+                );
+            }
+        }
     });
 }
 
@@ -652,6 +816,82 @@ mod tests {
             pdh_sample.total_mb_per_sec,
             pdh_sample.drives.iter().map(|d| &d.name).collect::<Vec<_>>(),
             procs.len()
+        );
+    }
+
+    #[test]
+    fn real_world_live_fire_burst_triggers_pdh_and_process_io() {
+        let mut pdh = PdhDiskMonitor::new().expect("PDH monitor initializes");
+        let mut pm = ProcessMonitor::new();
+        let my_pid = std::process::id();
+
+        let t0 = Instant::now();
+        let _ = pm.sample(t0, 2.0);
+
+        let app_stop = Arc::new(AtomicBool::new(false));
+        let early_stop = Arc::new(AtomicBool::new(false));
+        let app_stop_bg = Arc::clone(&app_stop);
+        let early_stop_bg = Arc::clone(&early_stop);
+
+        // Launch a real 2.5s write-through burst (~100 MB/s) in the background.
+        let writer = thread::spawn(move || {
+            live_fire::run_write_burst(
+                100.0,
+                Duration::from_millis(3000),
+                256,
+                &app_stop_bg,
+                Some(&early_stop_bg),
+            )
+            .expect("live-fire burst succeeds")
+        });
+
+        // Wait one real 2-second SSDWriteGuard sampling interval, then sample PDH + process I/O.
+        thread::sleep(Duration::from_secs(2));
+        let now = Instant::now();
+        let elapsed = now.duration_since(t0).as_secs_f64();
+        let pdh_sample = pdh.sample().expect("PDH sample succeeds");
+        let mut procs = pm.sample(now, elapsed);
+        procs.sort_by(|a, b| b.live_mb_per_sec.total_cmp(&a.live_mb_per_sec));
+
+        // Signal early stop as soon as we sampled (mirroring real monitor trigger).
+        early_stop.store(true, Ordering::Release);
+        let burst_res = writer.join().expect("writer thread joins");
+
+        let max_single = pdh_sample
+            .drives
+            .iter()
+            .map(|d| d.mb_per_sec)
+            .fold(0.0_f64, f64::max);
+        let live_drive_mbps = pdh_sample.total_mb_per_sec.max(max_single);
+
+        let self_proc = procs.iter().find(|p| p.pid == my_pid);
+        println!(
+            "LIVE-FIRE REAL-WORLD CHECK: wrote {:.1} MB in {:.2}s (writer {:.1} MB/s) | PDH measured {:.1} MB/s | #1 proc: {:?} | self proc: {:?}",
+            burst_res.bytes_written as f64 / BYTES_PER_MB,
+            burst_res.elapsed_secs,
+            burst_res.avg_mb_per_sec,
+            live_drive_mbps,
+            procs.first().map(|p| (&p.name, p.pid, format!("{:.1} MB/s", p.live_mb_per_sec))),
+            self_proc.map(|p| (&p.name, p.pid, format!("{:.1} MB/s", p.live_mb_per_sec), &p.full_path)),
+        );
+
+        assert!(
+            live_drive_mbps >= 25.0,
+            "Expected real PDH drive write >= 25 MB/s during live-fire burst, got {:.2} MB/s",
+            live_drive_mbps
+        );
+        let me = self_proc.expect("ProcessMonitor detected our own PID writing");
+        assert!(
+            me.live_mb_per_sec >= 25.0,
+            "Expected ProcessMonitor live rate >= 25 MB/s for self PID, got {:.2} MB/s",
+            me.live_mb_per_sec
+        );
+        assert!(!me.full_path.is_empty());
+
+        let expected_temp_dir = std::env::temp_dir().join(format!("SSDWriteGuard_LiveFire_{my_pid}"));
+        assert!(
+            !expected_temp_dir.exists(),
+            "Temp live-fire directory should be cleaned up automatically"
         );
     }
 }

@@ -25,7 +25,10 @@ A lightweight (~650 KB), native Windows 11 system tray utility written in Rust t
     - **Open Alert Log in Notepad++**
     - **Quick Status Snapshot**
     - **Edit Config (`config.json`) in Notepad++** (hot-reloads automatically when saved)
-    - **Test Alerts** submenu (3 dry-run simulated alerts + **Reset Alert Cooldowns**)
+    - **Test Alerts** submenu clearly separated into:
+      - **Synthetic (Dry-Run — No Disk Writes)**: 3 instant simulated alerts (`[SIMULATED TEST]`)
+      - **Live-Fire (Real Physical SSD Writes)**: **Quick ~2s Crazy-Write Burst** (triggers real PDH + `GetProcessIoCounters` detection immediately) and **Full 35s Sustained Spike** (exercises the full 30s timer with no shortcut)
+      - **Reset Alert Cooldowns**
     - **Snooze Alerts for 1 Hour**
     - **Exit**
 
@@ -121,14 +124,18 @@ Edit it anytime via **Tray Icon → Edit Config (`config.json`) in Notepad++**. 
 
 ## Testing & Verification
 
-### 1. Dry-Run Tests (No Disk Writes)
+### 1. Tray Menu Tests: Synthetic (Dry-Run) vs. Live-Fire (Real SSD Writes)
 Right-click the tray icon → **Test Alerts**:
-- **Simulate Antigravity `language_server.exe` Loop**
-- **Simulate NVIDIA `NVDisplay.Container.exe` Bug**
-- **Simulate AMD `AMDRSServ.exe` Telemetry Leak**
-- **Reset Alert Cooldowns**
 
-Dry-run alerts are clearly marked `[SIMULATED TEST]` in `alerts.log` and the popup while exercising the full sound, logging, Notepad++ `-n<line>`, and topmost dialog pipeline.
+- **Synthetic (Dry-Run — No Disk Writes):**
+  - **Synthetic: Antigravity `language_server.exe` Loop**
+  - **Synthetic: NVIDIA `NVDisplay.Container.exe` Bug**
+  - **Synthetic: AMD `AMDRSServ.exe` Telemetry Leak**
+  - *Zero disk writes (except appending to `alerts.log`). Tagged `[SIMULATED TEST]` in both the log and popup while exercising the exact same sound, logging, Notepad++ `-n<line>`, and topmost dialog pipeline.*
+- **Live-Fire (Real Physical SSD Writes):**
+  - **Live-Fire: Quick ~2s Crazy-Write Burst (Real PDH + I/O)** — writes a brief high-speed burst (`FILE_FLAG_WRITE_THROUGH` + `FlushFileBuffers` into `%TEMP%\SSDWriteGuard_LiveFire_<pid>\`) and arms a one-shot quick trigger so your **real** Windows PDH disk counters and `GetProcessIoCounters` attribution fire on the very first qualifying 2-second sample (stops immediately once triggered and deletes the temp file). Tagged `[LIVE-FIRE TEST]` in `alerts.log`.
+  - **Live-Fire: Full 35s Sustained Spike (Real Threshold)** — sustains real physical disk writes above your threshold for the full `sustained_seconds` window (no shortcut) to verify real-world sustained spike detection end-to-end.
+- **Reset Alert Cooldowns** — clears all active cooldown timers immediately for back-to-back testing.
 
 ### 2. Live End-to-End Simulator (`ssd_bug_sim.exe`)
 `ssd_bug_sim.exe` writes real physical bytes to `%TEMP%\SSDWriteGuard_Sim\` using Win32 `CreateFileW(FILE_FLAG_WRITE_THROUGH)` + `FlushFileBuffers` under impersonated process names and cleans up all temporary files on completion or `Ctrl+C`.
