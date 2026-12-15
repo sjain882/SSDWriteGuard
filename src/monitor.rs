@@ -3,7 +3,7 @@ use crate::config::{Config, ConfigWatcher};
 use crate::icons::TrayStatusColor;
 use crate::pdh_monitor::{DriveWriteRate, PdhDiskMonitor};
 use crate::process_monitor::{ProcessMonitor, ProcessWriteInfo, RollingWindow24h};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -113,6 +113,21 @@ fn poll_event_signaled(event: &Option<EventGuard>) -> bool {
     }
 }
 
+pub fn should_trigger_stepped(
+    current_gb: f64,
+    threshold_gb: f64,
+    step_gb: f64,
+    last_alert_gb: Option<f64>,
+) -> bool {
+    if current_gb < threshold_gb {
+        return false;
+    }
+    match last_alert_gb {
+        None => true,
+        Some(prev) => current_gb >= prev + step_gb.max(1.0),
+    }
+}
+
 pub fn resolve_leak_multiplier(cli_override: Option<f64>, cfg: &Config) -> f64 {
     if let Some(m) = cli_override
         && m.is_finite()
@@ -169,6 +184,8 @@ pub fn spawn_monitor_thread(
         let mut last_sustained_alert: Option<Instant> = None;
         let mut last_daily_alert: Option<Instant> = None;
         let mut last_any_alert: Option<Instant> = None;
+        let mut last_daily_drive_alert_gb: Option<f64> = None;
+        let mut last_daily_proc_alert_gb: HashMap<String, f64> = HashMap::new();
 
         while !stop_flag.load(Ordering::Relaxed) {
             // Sleep in short slices so Exit terminates promptly without waiting a full poll interval.
@@ -198,6 +215,8 @@ pub fn spawn_monitor_thread(
                 last_sustained_alert = None;
                 last_daily_alert = None;
                 last_any_alert = None;
+                last_daily_drive_alert_gb = None;
+                last_daily_proc_alert_gb.clear();
                 sustained_start = None;
             }
 
@@ -208,6 +227,8 @@ pub fn spawn_monitor_thread(
                 proc_monitor = ProcessMonitor::new();
                 let _ = proc_monitor.sample(now, poll_interval.as_secs_f64());
                 recent_drive_samples.clear();
+                last_daily_drive_alert_gb = None;
+                last_daily_proc_alert_gb.clear();
                 sustained_start = None;
             }
 
@@ -390,7 +411,7 @@ pub fn spawn_monitor_thread(
                 sustained_start = None;
             }
 
-            // --- Trigger 2: Silent Daily Leak ---
+            // --- Trigger 2: Silent Daily Leak (Split Per-Process vs Total Drive + Step Gating) ---
             // Hold off only while an active non-allowlisted >= threshold spike is counting up
             // toward Trigger 1, so high-speed spikes trigger Sustained Write Spike cleanly even
             // when `--test-leak-multiplier` is enabled.
@@ -402,16 +423,44 @@ pub fn spawn_monitor_thread(
                     .sum();
                 let non_allowlisted_drive_24h_gb = (drive_24h_gb - allowlisted_24h_gb).max(0.0);
 
-                let top_non_allowlisted_24h = processes
+                // Reset drive high-water mark if 24h rolling total drops back below threshold.
+                if non_allowlisted_drive_24h_gb < cfg.daily_gb_threshold {
+                    last_daily_drive_alert_gb = None;
+                }
+
+                // Clear per-process high-water marks once a process drops below threshold.
+                last_daily_proc_alert_gb.retain(|name_lc, _| {
+                    processes
+                        .iter()
+                        .filter(|p| p.name.to_ascii_lowercase() == *name_lc)
+                        .map(|p| p.rolling_24h_gb)
+                        .fold(0.0_f64, f64::max)
+                        >= cfg.single_process_daily_gb_threshold
+                });
+
+                let single_proc_offender = processes
                     .iter()
                     .filter(|p| !cfg.is_allowlisted(&p.name))
+                    .filter(|p| {
+                        let key = p.name.to_ascii_lowercase();
+                        let prev_gb = last_daily_proc_alert_gb.get(&key).copied();
+                        should_trigger_stepped(
+                            p.rolling_24h_gb,
+                            cfg.single_process_daily_gb_threshold,
+                            cfg.daily_leak_step_gb,
+                            prev_gb,
+                        )
+                    })
                     .max_by(|a, b| a.rolling_24h_bytes.cmp(&b.rolling_24h_bytes));
 
-                let single_proc_exceeded = top_non_allowlisted_24h
-                    .filter(|p| p.rolling_24h_gb >= cfg.daily_gb_threshold);
-                let total_drive_exceeded = non_allowlisted_drive_24h_gb >= cfg.daily_gb_threshold;
+                let total_drive_exceeded = should_trigger_stepped(
+                    non_allowlisted_drive_24h_gb,
+                    cfg.daily_gb_threshold,
+                    cfg.daily_leak_step_gb,
+                    last_daily_drive_alert_gb,
+                );
 
-                if single_proc_exceeded.is_some() || total_drive_exceeded {
+                if single_proc_offender.is_some() || total_drive_exceeded {
                     let cooldown_ok = last_daily_alert
                         .is_none_or(|prev| now.duration_since(prev) >= cooldown);
                     if !is_snoozed && cooldown_ok {
@@ -429,17 +478,22 @@ pub fn spawn_monitor_thread(
                             String::new()
                         };
 
-                        let reason = if let Some(offender) = single_proc_exceeded {
+                        let reason = if let Some(offender) = single_proc_offender {
+                            last_daily_proc_alert_gb.insert(
+                                offender.name.to_ascii_lowercase(),
+                                offender.rolling_24h_gb,
+                            );
                             format!(
-                                "Silent Daily Leak ({} PID {} wrote {:.2} GB >= {:.1} GB in 24h){mult_note}",
+                                "Silent Daily Leak ({} PID {} wrote {:.2} GB >= {:.1} GB/proc in 24h){mult_note}",
                                 offender.name,
                                 offender.pid,
                                 offender.rolling_24h_gb,
-                                cfg.daily_gb_threshold
+                                cfg.single_process_daily_gb_threshold
                             )
                         } else {
+                            last_daily_drive_alert_gb = Some(non_allowlisted_drive_24h_gb);
                             format!(
-                                "Silent Daily Leak (Physical drive non-allowlisted writes {:.2} GB >= {:.1} GB in 24h){mult_note}",
+                                "Silent Daily Leak (Physical drive non-allowlisted writes {:.2} GB >= {:.1} GB/drive in 24h){mult_note}",
                                 non_allowlisted_drive_24h_gb, cfg.daily_gb_threshold
                             )
                         };

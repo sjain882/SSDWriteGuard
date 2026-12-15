@@ -589,11 +589,13 @@ fn build_sim_amd_report() -> IncidentReport {
 
 fn format_poll_menu_label(cfg: &config::Config) -> String {
     format!(
-        "Poll Delay: every {}s  |  Alert: >= {:.0} MB/s ({}s) or {:.0} GB/24h",
+        "Poll: {}s  |  Alert: >= {:.0} MB/s ({}s)  |  24h: {:.0} GB/proc, {:.0} GB/drive (+{:.0} GB step)",
         cfg.poll_interval_secs,
         cfg.sustained_mbps_threshold,
         cfg.sustained_seconds,
-        cfg.daily_gb_threshold
+        cfg.single_process_daily_gb_threshold,
+        cfg.daily_gb_threshold,
+        cfg.daily_leak_step_gb
     )
 }
 
@@ -674,11 +676,16 @@ fn show_quick_status_snapshot(snapshot: &MonitorSnapshot) {
         snapshot.active_config.poll_interval_secs
     ));
     text.push_str(&format!(
-        "Thresholds                : >= {:.1} MB/s for {}s | >= {:.1} GB / 24h (cooldown {}m)\n",
+        "Sustained Spike Limit     : >= {:.1} MB/s for {}s (cooldown {}m)\n",
         snapshot.active_config.sustained_mbps_threshold,
         snapshot.active_config.sustained_seconds,
-        snapshot.active_config.daily_gb_threshold,
         snapshot.active_config.cooldown_minutes,
+    ));
+    text.push_str(&format!(
+        "Daily Leak Limit (24h)    : >= {:.1} GB/proc or >= {:.1} GB/drive (re-alert +{:.1} GB)\n",
+        snapshot.active_config.single_process_daily_gb_threshold,
+        snapshot.active_config.daily_gb_threshold,
+        snapshot.active_config.daily_leak_step_gb,
     ));
 
     if snapshot.effective_leak_multiplier > 1.0 {
@@ -737,9 +744,12 @@ mod tests {
     #[test]
     fn config_defaults_and_allowlist() {
         let cfg = Config::default();
+        assert_eq!(cfg.poll_interval_secs, 2);
         assert_eq!(cfg.sustained_mbps_threshold, 25.0);
         assert_eq!(cfg.sustained_seconds, 30);
-        assert_eq!(cfg.daily_gb_threshold, 25.0);
+        assert_eq!(cfg.single_process_daily_gb_threshold, 25.0);
+        assert_eq!(cfg.daily_gb_threshold, 75.0);
+        assert_eq!(cfg.daily_leak_step_gb, 10.0);
         assert_eq!(cfg.cooldown_minutes, 5);
         assert!(cfg.is_allowlisted("steam.exe"));
         assert!(cfg.is_allowlisted("STEAM.EXE"));
@@ -748,6 +758,21 @@ mod tests {
         assert!(cfg.is_allowlisted("TiWorker.exe"));
         assert!(cfg.is_allowlisted("TrustedInstaller.exe"));
         assert!(!cfg.is_allowlisted("language_server.exe"));
+    }
+
+    #[test]
+    fn stepped_daily_leak_prevents_5min_alert_spam() {
+        use crate::monitor::should_trigger_stepped;
+
+        // Below threshold -> never fires.
+        assert!(!should_trigger_stepped(24.9, 25.0, 10.0, None));
+        // Crosses threshold first time -> fires.
+        assert!(should_trigger_stepped(25.1, 25.0, 10.0, None));
+        // 5 minutes later at 25.4 GB -> suppressed (needs +10 GB step).
+        assert!(!should_trigger_stepped(25.4, 25.0, 10.0, Some(25.1)));
+        assert!(!should_trigger_stepped(35.0, 25.0, 10.0, Some(25.1)));
+        // Climbs +10 GB to 35.1 GB -> re-alerts!
+        assert!(should_trigger_stepped(35.1, 25.0, 10.0, Some(25.1)));
     }
 
     #[test]

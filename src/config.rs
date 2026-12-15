@@ -7,6 +7,18 @@ fn default_poll_interval_secs() -> u64 {
     2
 }
 
+fn default_single_process_daily_gb_threshold() -> f64 {
+    25.0
+}
+
+fn default_daily_gb_threshold() -> f64 {
+    75.0
+}
+
+fn default_daily_leak_step_gb() -> f64 {
+    10.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -14,7 +26,12 @@ pub struct Config {
     pub poll_interval_secs: u64,
     pub sustained_mbps_threshold: f64,
     pub sustained_seconds: u64,
+    #[serde(default = "default_single_process_daily_gb_threshold")]
+    pub single_process_daily_gb_threshold: f64,
+    #[serde(default = "default_daily_gb_threshold")]
     pub daily_gb_threshold: f64,
+    #[serde(default = "default_daily_leak_step_gb")]
+    pub daily_leak_step_gb: f64,
     pub cooldown_minutes: u64,
     pub allowlist: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27,7 +44,9 @@ impl Default for Config {
             poll_interval_secs: default_poll_interval_secs(),
             sustained_mbps_threshold: 25.0,
             sustained_seconds: 30,
-            daily_gb_threshold: 25.0,
+            single_process_daily_gb_threshold: default_single_process_daily_gb_threshold(),
+            daily_gb_threshold: default_daily_gb_threshold(),
+            daily_leak_step_gb: default_daily_leak_step_gb(),
             cooldown_minutes: 5,
             allowlist: vec![
                 "Steam.exe".to_string(),
@@ -146,8 +165,16 @@ fn read_config(path: &Path) -> Option<Config> {
     if cfg.sustained_seconds == 0 {
         cfg.sustained_seconds = 30;
     }
+    if !cfg.single_process_daily_gb_threshold.is_finite()
+        || cfg.single_process_daily_gb_threshold <= 0.0
+    {
+        cfg.single_process_daily_gb_threshold = default_single_process_daily_gb_threshold();
+    }
     if !cfg.daily_gb_threshold.is_finite() || cfg.daily_gb_threshold <= 0.0 {
-        cfg.daily_gb_threshold = 25.0;
+        cfg.daily_gb_threshold = default_daily_gb_threshold();
+    }
+    if !cfg.daily_leak_step_gb.is_finite() || cfg.daily_leak_step_gb <= 0.0 {
+        cfg.daily_leak_step_gb = default_daily_leak_step_gb();
     }
     if cfg.cooldown_minutes == 0 {
         cfg.cooldown_minutes = 5;

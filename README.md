@@ -12,7 +12,7 @@ A lightweight (~650 KB), native Windows 11 system tray utility written in Rust t
 - **Per-Process I/O Attribution (Zero Admin Required):** Uses `NtQuerySystemInformation(SystemProcessInformation)` (with `ToolHelp32` + `GetProcessIoCounters` fallback) plus `QueryFullProcessImageNameW` to track live MB/s and rolling 24-hour GB written for **all** processes—including `SYSTEM` and `TrustedInstaller` services (`TiWorker.exe`, `NVDisplay.Container.exe`, `AMDRSServ.exe`, `System`, `MsMpEng.exe`)—without Administrator privileges, plus an unaccounted-write guard so kernel/pagefile writes never misblame low-rate user apps.
 - **Two Independent Alert Triggers:**
   1. **Sustained Write Spike:** Physical drive write throughput stays `>= 25 MB/s` for `30` consecutive seconds while the #1 writing process is not on the allowlist.
-  2. **Silent Daily Leak:** Non-allowlisted physical drive writes—or any single non-allowlisted process's writes—exceed `25 GB` within a rolling 24-hour window, even if instantaneous write speed stays below 25 MB/s.
+  2. **Silent Daily Leak:** Any single non-allowlisted process exceeds `25 GB` (`single_process_daily_gb_threshold`) or total non-allowlisted physical drive writes exceed `75 GB` (`daily_gb_threshold`) within a rolling 24-hour window, even if instantaneous write speed stays below 25 MB/s. Re-alerts are step-gated (`+10 GB` by default) so crossing a daily threshold doesn't repeat every 5 minutes.
 - **Impossible-to-Miss Alerts:**
   1. Plays an audible alarm (`MessageBeep(MB_ICONHAND)` + `Beep(880, 300)` twice).
   2. Appends a structured incident report (timestamp, trigger, affected drives, live MB/s, 30s average, rolling 24h GB, and Top 5 writing processes with full paths) to `%LocalAppData%\SSDWriteGuard\alerts.log`.
@@ -109,7 +109,9 @@ On first launch, SSDWriteGuard automatically creates `%LocalAppData%\SSDWriteGua
   "poll_interval_secs": 2,
   "sustained_mbps_threshold": 25.0,
   "sustained_seconds": 30,
-  "daily_gb_threshold": 25.0,
+  "single_process_daily_gb_threshold": 25.0,
+  "daily_gb_threshold": 75.0,
+  "daily_leak_step_gb": 10.0,
   "cooldown_minutes": 5,
   "allowlist": [
     "Steam.exe",
